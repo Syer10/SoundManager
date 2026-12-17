@@ -20,7 +20,7 @@ namespace SoundManager
 
         public static void Main(string[] args)
         {
-            HideWindow();
+            MinimizeConsole();
             AppDomain.CurrentDomain.UnhandledException += (sender, e) => Log.Error((Exception)e.ExceptionObject);
 
             var path = args.Length > 0
@@ -199,15 +199,14 @@ namespace SoundManager
         }
 
         [DllImport("user32.dll")]
-        private static extern int ShowWindow(int Handle, int showState);
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
         [DllImport("kernel32.dll")]
-        public static extern int GetConsoleWindow();
+        private static extern IntPtr GetConsoleWindow();
 
-        public static void HideWindow()
+        private static void MinimizeConsole()
         {
-            var win = GetConsoleWindow();
-            ShowWindow(win, 0);
+            ShowWindow(GetConsoleWindow(), 6); // SW_MINIMIZE
         }
     }
 }
