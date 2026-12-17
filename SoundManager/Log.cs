@@ -24,6 +24,7 @@ namespace SoundManager
 
         private static void Write(string message)
         {
+            Console.WriteLine(message);
             try
             {
                 lock (Sync)
