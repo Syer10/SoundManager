@@ -16,23 +16,38 @@ namespace SoundManager
 
         private static List<string> _applications;
         private static List<AudioSessionManager2> _sessionManagers;
-        
+        private static MMDeviceEnumerator _deviceEnumerator;
+
         public static void Main(string[] args)
         {
             HideWindow();
-            string readContents;
-            using (var streamReader = new StreamReader(args[0], Encoding.UTF8))
+            AppDomain.CurrentDomain.UnhandledException += (sender, e) => Log.Error((Exception)e.ExceptionObject);
+
+            var path = args.Length > 0
+                ? args[0]
+                : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Applications.txt");
+            if (!File.Exists(path))
             {
-                readContents = streamReader.ReadToEnd();
+                Log.Info("Applications file not found: {0}", path);
+                return;
             }
-            _applications = readContents.Split(
-                new[] { "\r\n", "\r", "\n" },
-                StringSplitOptions.RemoveEmptyEntries
-            ).ToList();
+
+            _applications = File.ReadAllLines(path, Encoding.UTF8)
+                .Where(line => !string.IsNullOrWhiteSpace(line))
+                .Select(line => line.Trim())
+                .ToList();
+            Log.Info("Managing {0} application(s) from {1}", _applications.Count, path);
 
             SystemEvents.PowerModeChanged += SystemEvents_OnPowerChange;
 
-            Init();
+            try
+            {
+                Init();
+            }
+            catch (Exception e)
+            {
+                Log.Error(e);
+            }
 
             Console.ReadKey();
         }
@@ -54,6 +69,7 @@ namespace SoundManager
 
         private static void Dispose()
         {
+            if (_sessionManagers == null) return;
             foreach (var sessionManager in _sessionManagers)
             {
                 try
@@ -62,8 +78,7 @@ namespace SoundManager
                 }
                 catch (CoreAudioAPIException e)
                 {
-                    Console.WriteLine("Remove");
-                    Console.WriteLine(e);
+                    Log.Error(e);
                 }
                 try
                 {
@@ -71,23 +86,26 @@ namespace SoundManager
                 }
                 catch (CoreAudioAPIException e)
                 {
-                    Console.WriteLine("Dispose");
-                    Console.WriteLine(e);
+                    Log.Error(e);
                 }
             }
             _sessionManagers = null;
             Handler.Dispose();
+            if (_deviceEnumerator != null)
+            {
+                _deviceEnumerator.Dispose();
+                _deviceEnumerator = null;
+            }
         }
-        
+
         private static IEnumerable<AudioSessionManager2> GetDefaultAudioSessionManager2(DataFlow dataFlow)
         {
-            var enumerator = new MMDeviceEnumerator();
-            var devices = enumerator.EnumAudioEndpoints(dataFlow, DeviceState.Active);
+            _deviceEnumerator = new MMDeviceEnumerator();
+            var devices = _deviceEnumerator.EnumAudioEndpoints(dataFlow, DeviceState.Active);
             foreach (var device in devices)
             {
-                // Console.WriteLine("Device: " + device.FriendlyName);
-                var sessionManager = AudioSessionManager2.FromMMDevice(device);
-                yield return sessionManager;
+                Log.Info("Device: {0}", device.FriendlyName);
+                yield return AudioSessionManager2.FromMMDevice(device);
             }
         }
 
@@ -100,7 +118,18 @@ namespace SoundManager
                 {
                     foreach (var session in sessionEnumerator)
                     {
-                        var processHandler = new ProcessHandler(session);
+                        ProcessHandler processHandler;
+                        try
+                        {
+                            processHandler = new ProcessHandler(session);
+                        }
+                        catch (ArgumentException)
+                        {
+                            // Sessions linger briefly after their process exits
+                            session.Dispose();
+                            continue;
+                        }
+
                         if (names.Contains(processHandler.Process.ProcessName))
                         {
                             list.Add(processHandler);
@@ -115,20 +144,19 @@ namespace SoundManager
 
             return list;
         }
-        
+
         private static void SystemEvents_OnPowerChange(object s, PowerModeChangedEventArgs e)
         {
             if (e.Mode == PowerModes.Resume)
             {
-                Console.WriteLine("Resume");
+                Log.Info("Resume - {0:F}", DateTime.Now);
                 try
                 {
                     Dispose();
                 }
                 catch (Exception exception)
                 {
-                    Console.WriteLine(exception);
-                    throw;
+                    Log.Error(exception);
                 }
 
                 try
@@ -138,8 +166,7 @@ namespace SoundManager
                 }
                 catch (Exception exception)
                 {
-                    Console.WriteLine(exception);
-                    throw;
+                    Log.Error(exception);
                 }
 
             }
@@ -147,30 +174,30 @@ namespace SoundManager
             {
                 try
                 {
-                    Console.WriteLine("Suspend");
+                    Log.Info("Suspend - {0:F}", DateTime.Now);
                     Dispose();
                 }
                 catch (Exception exception)
                 {
-                    Console.WriteLine(exception);
-                    throw;
+                    Log.Error(exception);
                 }
 
             }
             else if (e.Mode == PowerModes.StatusChange)
             {
-                Console.WriteLine("StatusChange");
+                Log.Info("StatusChange - {0:F}", DateTime.Now);
             }
         }
 
         private static void AudioSession_SessionCreated(object sender, SessionCreatedEventArgs e)
         {
+            Log.Info("Audio_Session_Created - {0:F}", DateTime.Now);
             foreach (var processHandler in GetProcesses(_applications, _sessionManagers))
             {
                 Handler.AddProcessHandler(processHandler);
             }
         }
-        
+
         [DllImport("user32.dll")]
         private static extern int ShowWindow(int Handle, int showState);
 
@@ -179,7 +206,7 @@ namespace SoundManager
 
         public static void HideWindow()
         {
-            int win = GetConsoleWindow();
+            var win = GetConsoleWindow();
             ShowWindow(win, 0);
         }
     }

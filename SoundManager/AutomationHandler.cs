@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Windows.Automation;
 using Microsoft.Win32;
@@ -9,97 +10,158 @@ namespace SoundManager
 {
     public class AutomationHandler : IDisposable
     {
-        private readonly List<ProcessHandler> _processes = new List<ProcessHandler>();
+        private readonly object _sync = new object();
+        private List<ProcessHandler> Processes { get; } = new List<ProcessHandler>();
+        private bool _focusHandlerAttached;
 
         public void Init()
         {
-            SystemEvents.SessionSwitch += SystemEvents_SessionSwitch;
-            Automation.AddAutomationFocusChangedEventHandler(OnFocusChangedHandler);
+            lock (_sync)
+            {
+                SystemEvents.SessionSwitch += SystemEvents_SessionSwitch;
+                if (!_focusHandlerAttached)
+                {
+                    Automation.AddAutomationFocusChangedEventHandler(OnFocusChangedHandler);
+                    _focusHandlerAttached = true;
+                }
+            }
         }
 
         public void AddProcessHandler(ProcessHandler processHandler)
         {
-            if (
-                _processes.Any(otherProcessHandler => 
-                        processHandler.Process.Id.Equals(otherProcessHandler.Process.Id) &&
-                        processHandler.SessionControl.SessionIdentifier.Equals(otherProcessHandler.SessionControl.SessionIdentifier)
+            lock (_sync)
+            {
+                if (
+                    Processes.Any(otherProcessHandler =>
+                            processHandler.Process.Id == otherProcessHandler.Process.Id &&
+                            processHandler.SessionControl.SessionIdentifier == otherProcessHandler.SessionControl.SessionIdentifier
+                        )
                     )
-                )
-            {
-                processHandler.Dispose();
-            }
-            else
-            {
-                Console.WriteLine("  Adding audio handler for {0}", processHandler.Process.ProcessName);
+                {
+                    processHandler.Dispose();
+                    return;
+                }
+
+                Log.Info("  Adding audio handler for {0}", processHandler.Process.ProcessName);
+                processHandler.Process.EnableRaisingEvents = true;
                 processHandler.Process.Exited += delegate
                 {
-                    RemoveProcessHandler(processHandler);
+                    lock (_sync)
+                    {
+                        Log.Info("  Removing audio handler for {0}", processHandler.Process.ProcessName);
+                        Processes.Remove(processHandler);
+                        processHandler.Dispose();
+                    }
                 };
-                _processes.Add(processHandler);
+                Processes.Add(processHandler);
             }
         }
 
+        [SuppressMessage("ReSharper.DPA", "DPA0002: Excessive memory allocations in SOH", MessageId = "type: SystemProcessInformation")]
         private void OnFocusChangedHandler(object src, AutomationFocusChangedEventArgs args)
         {
             var element = src as AutomationElement;
             if (element == null) return;
 
-            using (var process = Process.GetProcessById(element.Current.ProcessId))
+            Process process;
+            try
             {
-                foreach (var processHandler in _processes)
+                process = Process.GetProcessById(element.Current.ProcessId);
+            }
+            catch (ArgumentException)
+            {
+                // The focused process exited before we could look it up
+                return;
+            }
+
+            using (process)
+            {
+                List<ProcessHandler> removedHandlers = null;
+                lock (_sync)
                 {
-                    if (processHandler.Process.ProcessName.Equals(process.ProcessName))
+                    foreach (var processHandler in Processes)
                     {
-                        if (!processHandler.SimpleVolume.IsMuted) continue;
-                        Console.WriteLine("  Unmuting: {0}", processHandler.Process.ProcessName);
-                        processHandler.SimpleVolume.IsMuted = false;
+                        if (processHandler.Process.HasExited || processHandler.SessionControl.IsDisposed)
+                        {
+                            Log.Info("  Removing audio handler for {0}", processHandler.Process.ProcessName);
+                            processHandler.Dispose();
+                            if (removedHandlers == null)
+                            {
+                                removedHandlers = new List<ProcessHandler>();
+                            }
+                            removedHandlers.Add(processHandler);
+                        }
+                        else if (processHandler.Process.ProcessName == process.ProcessName)
+                        {
+                            if (processHandler.SimpleVolume.IsMuted)
+                            {
+                                Log.Info("  Unmuting: {0}", processHandler.Process.ProcessName);
+                                processHandler.SimpleVolume.IsMuted = false;
+                            }
+                        }
+                        else if (!processHandler.SimpleVolume.IsMuted)
+                        {
+                            Log.Info("  Muting: {0}", processHandler.Process.ProcessName);
+                            processHandler.SimpleVolume.IsMuted = true;
+                        }
                     }
-                    else if (!processHandler.SimpleVolume.IsMuted)
+
+                    if (removedHandlers != null)
                     {
-                        Console.WriteLine("  Muting: {0}", processHandler.Process.ProcessName);
-                        processHandler.SimpleVolume.IsMuted = true;
-                    }
-                    else if (processHandler.Process.HasExited)
-                    {
-                        RemoveProcessHandler(processHandler);
+                        foreach (var removedHandler in removedHandlers)
+                        {
+                            Processes.Remove(removedHandler);
+                        }
                     }
                 }
             }
-        }
-
-        private void RemoveProcessHandler(ProcessHandler processHandler)
-        {
-            Console.WriteLine("  Removing audio handler for {0}", processHandler.Process.ProcessName);
-            processHandler.Dispose();
-            _processes.Remove(processHandler);
         }
 
         private void SystemEvents_SessionSwitch(object sender, SessionSwitchEventArgs e)
         {
+            Log.Info("System_Events_Session_Switch - {0:F}", DateTime.Now);
             if (e.Reason == SessionSwitchReason.SessionLock)
             {
-                foreach (var processHandler in _processes)
+                lock (_sync)
                 {
-                    processHandler.SimpleVolume.IsMuted = true;
+                    foreach (var processHandler in Processes.Where(processHandler => !processHandler.SessionControl.IsDisposed))
+                    {
+                        processHandler.SimpleVolume.IsMuted = true;
+                    }
                 }
-                Automation.RemoveAutomationFocusChangedEventHandler(OnFocusChangedHandler);
+
+                if (_focusHandlerAttached)
+                {
+                    Automation.RemoveAutomationFocusChangedEventHandler(OnFocusChangedHandler);
+                    _focusHandlerAttached = false;
+                }
             }
             else if (e.Reason == SessionSwitchReason.SessionUnlock)
             {
-                Automation.RemoveAutomationFocusChangedEventHandler(OnFocusChangedHandler);
-                Automation.AddAutomationFocusChangedEventHandler(OnFocusChangedHandler);
+                if (!_focusHandlerAttached)
+                {
+                    Automation.AddAutomationFocusChangedEventHandler(OnFocusChangedHandler);
+                    _focusHandlerAttached = true;
+                }
             }
         }
 
         public void Dispose()
         {
-            foreach (var processHandler in _processes)
+            lock (_sync)
             {
-                processHandler.Dispose();
+                foreach (var processHandler in Processes)
+                {
+                    processHandler.Dispose();
+                }
+                Processes.Clear();
+                SystemEvents.SessionSwitch -= SystemEvents_SessionSwitch;
+                if (_focusHandlerAttached)
+                {
+                    Automation.RemoveAutomationFocusChangedEventHandler(OnFocusChangedHandler);
+                    _focusHandlerAttached = false;
+                }
             }
-            _processes.RemoveAll(handler => true);
-            SystemEvents.SessionSwitch -= SystemEvents_SessionSwitch;
-            Automation.RemoveAutomationFocusChangedEventHandler(OnFocusChangedHandler);
         }
     }
 }
