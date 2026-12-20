@@ -38,6 +38,7 @@ namespace SoundManager
                         )
                     )
                 {
+                    Log.Info("  Duplicate handler for {0} on session {1} - discarded", processHandler.Process.ProcessName, processHandler.SessionControl.SessionIdentifier);
                     processHandler.Dispose();
                     return;
                 }
@@ -63,14 +64,15 @@ namespace SoundManager
             var element = src as AutomationElement;
             if (element == null) return;
 
+            var processId = element.Current.ProcessId;
             Process process;
             try
             {
-                process = Process.GetProcessById(element.Current.ProcessId);
+                process = Process.GetProcessById(processId);
             }
             catch (ArgumentException)
             {
-                // The focused process exited before we could look it up
+                Log.Info("  Focus event for exited process {0}", processId);
                 return;
             }
 
@@ -79,6 +81,8 @@ namespace SoundManager
                 List<ProcessHandler> removedHandlers = null;
                 lock (_sync)
                 {
+                    bool stateChanged = false;
+                    bool focusedIsManaged = false;
                     foreach (var processHandler in Processes)
                     {
                         if (processHandler.Process.HasExited || processHandler.SessionControl.IsDisposed)
@@ -90,20 +94,30 @@ namespace SoundManager
                                 removedHandlers = new List<ProcessHandler>();
                             }
                             removedHandlers.Add(processHandler);
+                            stateChanged = true;
                         }
                         else if (processHandler.Process.ProcessName == process.ProcessName)
                         {
+                            focusedIsManaged = true;
                             if (processHandler.SimpleVolume.IsMuted)
                             {
                                 Log.Info("  Unmuting: {0}", processHandler.Process.ProcessName);
                                 processHandler.SimpleVolume.IsMuted = false;
+                                stateChanged = true;
                             }
                         }
                         else if (!processHandler.SimpleVolume.IsMuted)
                         {
                             Log.Info("  Muting: {0}", processHandler.Process.ProcessName);
                             processHandler.SimpleVolume.IsMuted = true;
+                            stateChanged = true;
                         }
+                    }
+
+                    // Only log focus changes that matter, so Tab-within-app events stay quiet
+                    if (stateChanged || focusedIsManaged)
+                    {
+                        Log.Info("  Focus: {0} (pid {1})", process.ProcessName, processId);
                     }
 
                     if (removedHandlers != null)
@@ -119,16 +133,19 @@ namespace SoundManager
 
         private void SystemEvents_SessionSwitch(object sender, SessionSwitchEventArgs e)
         {
-            Log.Info("System_Events_Session_Switch - {0:F}", DateTime.Now);
+            Log.Info("System_Events_Session_Switch ({0}) - {1:F}", e.Reason, DateTime.Now);
             if (e.Reason == SessionSwitchReason.SessionLock)
             {
+                int muted = 0;
                 lock (_sync)
                 {
                     foreach (var processHandler in Processes.Where(processHandler => !processHandler.SessionControl.IsDisposed))
                     {
                         processHandler.SimpleVolume.IsMuted = true;
+                        muted++;
                     }
                 }
+                Log.Info("  Muted {0} handler(s) on lock", muted);
 
                 if (_focusHandlerAttached)
                 {

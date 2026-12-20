@@ -23,6 +23,9 @@ namespace SoundManager
             MinimizeConsole();
             AppDomain.CurrentDomain.UnhandledException += (sender, e) => Log.Error((Exception)e.ExceptionObject);
 
+            var assembly = System.Reflection.Assembly.GetExecutingAssembly();
+            Log.Info("SoundManager v{0} starting from {1}", assembly.GetName().Version, assembly.Location);
+
             var path = args.Length > 0
                 ? args[0]
                 : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Applications.txt");
@@ -55,6 +58,10 @@ namespace SoundManager
         private static void Init()
         {
             _sessionManagers = GetDefaultAudioSessionManager2(DataFlow.Render).ToList();
+            if (_sessionManagers.Count == 0)
+            {
+                Log.Info("No active render devices found");
+            }
             foreach (var sessionManager in _sessionManagers)
             {
                 sessionManager.SessionCreated += AudioSession_SessionCreated;
@@ -123,10 +130,26 @@ namespace SoundManager
                         {
                             processHandler = new ProcessHandler(session);
                         }
-                        catch (ArgumentException)
+                        catch (Exception e) when (e is ArgumentException || e is CoreAudioAPIException)
                         {
-                            // Sessions linger briefly after their process exits
-                            session.Dispose();
+                            // Sessions linger briefly after their process exits; the dispose may fail too
+                            string displayName;
+                            try
+                            {
+                                displayName = session.DisplayName;
+                            }
+                            catch (Exception)
+                            {
+                                displayName = "?";
+                            }
+                            Log.Info("  Skipped session '{0}' ({1})", displayName, e.GetType().Name);
+                            try
+                            {
+                                session.Dispose();
+                            }
+                            catch (CoreAudioAPIException)
+                            {
+                            }
                             continue;
                         }
 

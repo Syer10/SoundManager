@@ -11,6 +11,7 @@ namespace SoundManager
         public Process Process { get; }
         public SimpleAudioVolume SimpleVolume { get; }
         public AudioSessionControl2 SessionControl { get; }
+        public AudioSessionControl Session { get; }
 
         public ProcessHandler(Process process, SimpleAudioVolume simpleVolume, AudioSessionControl2 sessionControl)
         {
@@ -28,9 +29,26 @@ namespace SoundManager
         
         public ProcessHandler(AudioSessionControl session)
         {
-            SimpleVolume = session.QueryInterface<SimpleAudioVolume>();
-            SessionControl = session.QueryInterface<AudioSessionControl2>();
-            Process = Process.GetProcessById(SessionControl.ProcessID);
+            Session = session;
+            try
+            {
+                SimpleVolume = session.QueryInterface<SimpleAudioVolume>();
+                SessionControl = session.QueryInterface<AudioSessionControl2>();
+                Process = Process.GetProcessById(SessionControl.ProcessID);
+            }
+            catch
+            {
+                // Leak nothing: finalized ComObjects can throw on dead sessions and take the process down
+                if (SimpleVolume != null && !SimpleVolume.IsDisposed)
+                {
+                    try { SimpleVolume.Dispose(); } catch (CoreAudioAPIException) { }
+                }
+                if (SessionControl != null && !SessionControl.IsDisposed)
+                {
+                    try { SessionControl.Dispose(); } catch (CoreAudioAPIException) { }
+                }
+                throw;
+            }
         }
 
         public void Dispose()
@@ -61,6 +79,17 @@ namespace SoundManager
                 try
                 {
                     SessionControl.Dispose();
+                }
+                catch (CoreAudioAPIException e)
+                {
+                    Log.Error(e);
+                }
+            }
+            if (Session != null && !Session.IsDisposed)
+            {
+                try
+                {
+                    Session.Dispose();
                 }
                 catch (CoreAudioAPIException e)
                 {
