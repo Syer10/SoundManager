@@ -17,6 +17,8 @@ namespace SoundManager
         private static List<string> _applications;
         private static List<AudioSessionManager2> _sessionManagers;
         private static MMDeviceEnumerator _deviceEnumerator;
+        private static readonly object InitSync = new object();
+        private static bool _noActiveDevicesLogged;
 
         public static void Main(string[] args)
         {
@@ -52,7 +54,47 @@ namespace SoundManager
                 Log.Error(e);
             }
 
+            StartWatchdog();
+
             Console.ReadKey();
+        }
+
+        private static void StartWatchdog()
+        {
+            var watchdog = new Thread(() =>
+            {
+                while (true)
+                {
+                    Thread.Sleep(TimeSpan.FromSeconds(30));
+                    try
+                    {
+                        // SystemEvents Resume is not guaranteed after suspend; self-heal instead
+                        if (_sessionManagers == null || _sessionManagers.Count == 0)
+                        {
+                            if (_sessionManagers == null)
+                            {
+                                Log.Info("Watchdog: session managers gone, re-initializing");
+                            }
+                            Reinit();
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        Log.Error(e);
+                    }
+                }
+            })
+            { IsBackground = true };
+            watchdog.Start();
+        }
+
+        private static void Reinit()
+        {
+            lock (InitSync)
+            {
+                Dispose();
+                Init();
+            }
         }
 
         private static void Init()
@@ -60,7 +102,15 @@ namespace SoundManager
             _sessionManagers = GetDefaultAudioSessionManager2(DataFlow.Render).ToList();
             if (_sessionManagers.Count == 0)
             {
-                Log.Info("No active render devices found");
+                if (!_noActiveDevicesLogged)
+                {
+                    Log.Info("No active render devices found");
+                    _noActiveDevicesLogged = true;
+                }
+            }
+            else
+            {
+                _noActiveDevicesLogged = false;
             }
             foreach (var sessionManager in _sessionManagers)
             {
@@ -175,17 +225,8 @@ namespace SoundManager
                 Log.Info("Resume - {0:F}", DateTime.Now);
                 try
                 {
-                    Dispose();
-                }
-                catch (Exception exception)
-                {
-                    Log.Error(exception);
-                }
-
-                try
-                {
                     Thread.Sleep(TimeSpan.FromSeconds(10));
-                    Init();
+                    Reinit();
                 }
                 catch (Exception exception)
                 {
