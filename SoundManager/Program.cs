@@ -71,11 +71,12 @@ namespace SoundManager
                         // SystemEvents Resume is not guaranteed after suspend; self-heal instead
                         if (_sessionManagers == null || _sessionManagers.Count == 0)
                         {
-                            if (_sessionManagers == null)
+                            var wasTornDown = _sessionManagers == null;
+                            Reinit();
+                            if (wasTornDown)
                             {
                                 Log.Info("Watchdog: session managers gone, re-initializing");
                             }
-                            Reinit();
                         }
                     }
                     catch (Exception e)

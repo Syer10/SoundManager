@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Windows.Automation;
+using CSCore.CoreAudioAPI;
 using Microsoft.Win32;
 
 namespace SoundManager
@@ -61,73 +62,101 @@ namespace SoundManager
         [SuppressMessage("ReSharper.DPA", "DPA0002: Excessive memory allocations in SOH", MessageId = "type: SystemProcessInformation")]
         private void OnFocusChangedHandler(object src, AutomationFocusChangedEventArgs args)
         {
-            var element = src as AutomationElement;
-            if (element == null) return;
-
-            var processId = element.Current.ProcessId;
-            Process process;
+            // Exceptions escaping into the UIA native callback kill the event sink silently
             try
             {
-                process = Process.GetProcessById(processId);
-            }
-            catch (ArgumentException)
-            {
-                Log.Info("  Focus event for exited process {0}", processId);
-                return;
-            }
+                var element = src as AutomationElement;
+                if (element == null) return;
 
-            using (process)
-            {
-                List<ProcessHandler> removedHandlers = null;
-                lock (_sync)
+                var processId = element.Current.ProcessId;
+                Process process;
+                try
                 {
-                    bool stateChanged = false;
-                    bool focusedIsManaged = false;
-                    foreach (var processHandler in Processes)
+                    process = Process.GetProcessById(processId);
+                }
+                catch (ArgumentException)
+                {
+                    Log.Info("  Focus event for exited process {0}", processId);
+                    return;
+                }
+
+                Log.Info("  Focus: {0} (pid {1})", process.ProcessName, processId);
+
+                using (process)
+                {
+                    List<ProcessHandler> removedHandlers = null;
+                    lock (_sync)
                     {
-                        if (processHandler.Process.HasExited || processHandler.SessionControl.IsDisposed)
+                        bool stateChanged = false;
+                        bool focusedIsManaged = false;
+                        foreach (var processHandler in Processes)
                         {
-                            Log.Info("  Removing audio handler for {0}", processHandler.Process.ProcessName);
-                            processHandler.Dispose();
-                            if (removedHandlers == null)
+                            if (processHandler.Process.HasExited || processHandler.SessionControl.IsDisposed)
                             {
-                                removedHandlers = new List<ProcessHandler>();
-                            }
-                            removedHandlers.Add(processHandler);
-                            stateChanged = true;
-                        }
-                        else if (processHandler.Process.ProcessName == process.ProcessName)
-                        {
-                            focusedIsManaged = true;
-                            if (processHandler.SimpleVolume.IsMuted)
-                            {
-                                Log.Info("  Unmuting: {0}", processHandler.Process.ProcessName);
-                                processHandler.SimpleVolume.IsMuted = false;
+                                Log.Info("  Removing audio handler for {0}", processHandler.Process.ProcessName);
+                                processHandler.Dispose();
+                                if (removedHandlers == null)
+                                {
+                                    removedHandlers = new List<ProcessHandler>();
+                                }
+                                removedHandlers.Add(processHandler);
                                 stateChanged = true;
                             }
+                            else
+                            {
+                                try
+                                {
+                                    if (processHandler.Process.ProcessName == process.ProcessName)
+                                    {
+                                        focusedIsManaged = true;
+                                        if (processHandler.SimpleVolume.IsMuted)
+                                        {
+                                            Log.Info("  Unmuting: {0}", processHandler.Process.ProcessName);
+                                            processHandler.SimpleVolume.IsMuted = false;
+                                            stateChanged = true;
+                                        }
+                                    }
+                                    else if (!processHandler.SimpleVolume.IsMuted)
+                                    {
+                                        Log.Info("  Muting: {0}", processHandler.Process.ProcessName);
+                                        processHandler.SimpleVolume.IsMuted = true;
+                                        stateChanged = true;
+                                    }
+                                }
+                                catch (CoreAudioAPIException e)
+                                {
+                                    // The session died underneath us (common after resume); drop it and let SessionCreated re-add it
+                                    Log.Info("  Removing audio handler for {0} (session gone: {1})", processHandler.Process.ProcessName, e.Message);
+                                    processHandler.Dispose();
+                                    if (removedHandlers == null)
+                                    {
+                                        removedHandlers = new List<ProcessHandler>();
+                                    }
+                                    removedHandlers.Add(processHandler);
+                                    stateChanged = true;
+                                }
+                            }
                         }
-                        else if (!processHandler.SimpleVolume.IsMuted)
+
+                        // Only log focus changes that matter, so Tab-within-app events stay quiet
+                        if (stateChanged || focusedIsManaged)
                         {
-                            Log.Info("  Muting: {0}", processHandler.Process.ProcessName);
-                            processHandler.SimpleVolume.IsMuted = true;
-                            stateChanged = true;
+                            Log.Info("  Focus state: {0} (pid {1})", process.ProcessName, processId);
                         }
-                    }
 
-                    // Only log focus changes that matter, so Tab-within-app events stay quiet
-                    if (stateChanged || focusedIsManaged)
-                    {
-                        Log.Info("  Focus: {0} (pid {1})", process.ProcessName, processId);
-                    }
-
-                    if (removedHandlers != null)
-                    {
-                        foreach (var removedHandler in removedHandlers)
+                        if (removedHandlers != null)
                         {
-                            Processes.Remove(removedHandler);
+                            foreach (var removedHandler in removedHandlers)
+                            {
+                                Processes.Remove(removedHandler);
+                            }
                         }
                     }
                 }
+            }
+            catch (Exception e)
+            {
+                Log.Error(e);
             }
         }
 
