@@ -17,6 +17,8 @@ namespace SoundManager
         private static List<string> _applications;
         private static List<AudioSessionManager2> _sessionManagers;
         private static MMDeviceEnumerator _deviceEnumerator;
+        private static List<string> _deviceIds;
+        private static volatile bool _deviceEventsDirty;
         private static readonly object InitSync = new object();
         private static bool _noActiveDevicesLogged;
 
@@ -68,15 +70,19 @@ namespace SoundManager
                     Thread.Sleep(TimeSpan.FromSeconds(30));
                     try
                     {
-                        // SystemEvents Resume is not guaranteed after suspend; self-heal instead
-                        if (_sessionManagers == null || _sessionManagers.Count == 0)
+                        lock (InitSync)
                         {
-                            var wasTornDown = _sessionManagers == null;
-                            Reinit();
-                            if (wasTornDown)
+                            // SystemEvents Resume is not guaranteed after suspend; self-heal instead
+                            bool tornDown = _sessionManagers == null || _sessionManagers.Count == 0;
+                            bool devicesChanged = !tornDown && (_deviceEventsDirty || DevicesChanged());
+                            if (tornDown || devicesChanged)
                             {
-                                Log.Info("Watchdog: session managers gone, re-initializing");
+                                Reinit();
+                                Log.Info(tornDown
+                                    ? "Watchdog: session managers gone, re-initializing"
+                                    : "Watchdog: active render devices changed, re-initializing");
                             }
+                            _deviceEventsDirty = false;
                         }
                     }
                     catch (Exception e)
@@ -113,6 +119,12 @@ namespace SoundManager
             {
                 _noActiveDevicesLogged = false;
             }
+
+            _deviceEnumerator.DeviceAdded += DeviceEnumerator_DeviceAdded;
+            _deviceEnumerator.DeviceRemoved += DeviceEnumerator_DeviceRemoved;
+            _deviceEnumerator.DefaultDeviceChanged += DeviceEnumerator_DefaultDeviceChanged;
+            _deviceEnumerator.DeviceStateChanged += DeviceEnumerator_DeviceStateChanged;
+
             foreach (var sessionManager in _sessionManagers)
             {
                 sessionManager.SessionCreated += AudioSession_SessionCreated;
@@ -159,7 +171,8 @@ namespace SoundManager
         private static IEnumerable<AudioSessionManager2> GetDefaultAudioSessionManager2(DataFlow dataFlow)
         {
             _deviceEnumerator = new MMDeviceEnumerator();
-            var devices = _deviceEnumerator.EnumAudioEndpoints(dataFlow, DeviceState.Active);
+            var devices = _deviceEnumerator.EnumAudioEndpoints(dataFlow, DeviceState.Active).ToList();
+            _deviceIds = devices.Select(device => device.DeviceID).ToList();
             foreach (var device in devices)
             {
                 Log.Info("Device: {0}", device.FriendlyName);
@@ -261,6 +274,42 @@ namespace SoundManager
             {
                 Handler.AddProcessHandler(processHandler);
             }
+        }
+
+        private static void DeviceEnumerator_DeviceAdded(object sender, DeviceNotificationEventArgs e)
+        {
+            Log.Info("Device added: {0}", e.DeviceId);
+            _deviceEventsDirty = true;
+        }
+
+        private static void DeviceEnumerator_DeviceRemoved(object sender, DeviceNotificationEventArgs e)
+        {
+            Log.Info("Device removed: {0}", e.DeviceId);
+            _deviceEventsDirty = true;
+        }
+
+        private static void DeviceEnumerator_DefaultDeviceChanged(object sender, DefaultDeviceChangedEventArgs e)
+        {
+            if (e.DataFlow == DataFlow.Render)
+            {
+                Log.Info("Default render device changed: {0}", e.DeviceId);
+                _deviceEventsDirty = true;
+            }
+        }
+
+        private static void DeviceEnumerator_DeviceStateChanged(object sender, DeviceStateChangedEventArgs e)
+        {
+            Log.Info("Device state changed: {0} -> {1}", e.DeviceId, e.DeviceState);
+            _deviceEventsDirty = true;
+        }
+
+        private static bool DevicesChanged()
+        {
+            if (_deviceEnumerator == null || _deviceIds == null) return false;
+            var current = _deviceEnumerator.EnumAudioEndpoints(DataFlow.Render, DeviceState.Active)
+                .Select(device => device.DeviceID)
+                .ToList();
+            return !_deviceIds.SequenceEqual(current);
         }
 
         [DllImport("user32.dll")]
